@@ -77,6 +77,28 @@ passed through on every harness.
 OpenCode's remove returns an error that names the missing command. Vibe's
 remove prints "not configured" and exits 0 for a missing name.
 
+## How this differs from `agent-config`
+
+[`agent-config`](https://crates.io/crates/agent-config) (MIT, actively
+developed) is the closest existing crate: it also installs MCP servers into
+many agent harnesses, but it **writes the config files itself** (atomic
+writes, first-touch `.bak` backups, tagged reversible ledgers) instead of
+calling the harness CLI.
+
+| | mcp-install (this crate) | agent-config |
+| --- | --- | --- |
+| Mechanism | Runs the harness's own `mcp add` / `mcp remove` | Edits `settings.json` / `config.toml` / `mcp.json` directly |
+| Config format changes | The harness CLI absorbs them | The crate must track each harness's layout |
+| Harness validation | The CLI validates the entry on add | None until the harness reads the file |
+| Works without a harness CLI | No | Yes |
+| Write guarantees | Whatever the harness CLI does | Atomic writes, backups, idempotent, reversible |
+| Scope of install | One MCP server | MCP servers, hooks, skills, instruction files |
+
+**Conclusion:** use this crate when the harness owns a documented CLI and
+you want its validation and future format handling for free; use
+`agent-config` when you need file-level guarantees (atomic, reversible
+writes) or the harness has no CLI. They are complementary, not duplicates.
+
 ## Embedding
 
 `Installer::with_runner` takes anything that implements `Runner`. That is
