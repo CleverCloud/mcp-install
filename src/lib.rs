@@ -1,0 +1,518 @@
+//! Install an MCP server into agent harnesses by calling their own CLIs.
+//!
+//! The crate does not edit configuration files. Each harness owns its format,
+//! and that format moves. [`Installer`] builds the arguments the CLI documents
+//! and runs that program.
+//!
+//! ```
+//! use mcp_install::{Harness, Installer, Scope, Server};
+//!
+//! let installer = Installer::new().scope(Scope::User);
+//! let server = Server::http("etiage", "http://127.0.0.1:47113/mcp").unwrap();
+//! let command = installer.install_command(Harness::ClaudeCode, &server).unwrap();
+//! assert_eq!(command.program, "claude");
+//! assert_eq!(command.args[..4].join(" "), "mcp add --scope user");
+//! ```
+//!
+//! # Scope
+//!
+//! [`Scope::User`] is the default. It writes the configuration that applies
+//! to every project. [`Scope::Project`] writes the project file of
+//! [`Installer::current_dir`], or of the process working directory when that
+//! is unset. Claude Code also has [`Scope::Local`]. A scope a harness does
+//! not implement is an error, not a silent fallback.
+//!
+//! # What a second install does
+//!
+//! | Harness | Second install |
+//! | --- | --- |
+//! | Claude Code | [`Outcome::AlreadyInstalled`], the existing entry is kept |
+//! | Codex | [`Outcome::AlreadyInstalled`], after `mcp get` (its stdout is discarded) |
+//! | pi | [`Outcome::Replaced`] |
+//! | Grok, OpenCode | [`Outcome::Installed`] — the CLI updates the same entry and still says it added it |
+//!
+//! OpenCode has no remove command. [`Installer::remove`] returns
+//! [`Error::Unsupported`] for it.
+//!
+//! Versions these arguments were checked against, on 2026-12-08: Claude Code
+//! 2.1.339, codex-cli 0.174.0, pi 1.8.0, grok 1.0.104, opencode 2.4.5.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod model;
+mod plan;
+mod run;
+
+pub use model::{Harness, Outcome, Scope, Server};
+pub use run::{Invocation, Output, ProcessRunner, Runner};
+
+use std::path::PathBuf;
+
+/// A failure while preparing or running a harness command.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The server description itself is not usable.
+    Invalid {
+        /// What is wrong, in English, with no secret values.
+        message: String,
+    },
+    /// The harness CLI has no way to express this request.
+    Unsupported {
+        /// The harness that was asked.
+        harness: Harness,
+        /// The missing ability, in English.
+        feature: &'static str,
+    },
+    /// The executable could not be found.
+    ProgramNotFound {
+        /// The program name or path that was tried.
+        program: String,
+    },
+    /// The CLI ran and exited with a failure this crate does not interpret.
+    CommandFailed {
+        /// The program that failed.
+        program: String,
+        /// The exit status, or `-1` when a signal stopped the process.
+        status: i32,
+        /// Standard error from the CLI.
+        stderr: String,
+    },
+    /// Starting the process failed for a reason other than a missing program.
+    Io(std::io::Error),
+}
+
+impl Error {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid {
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn unsupported(harness: Harness, feature: &'static str) -> Self {
+        Self::Unsupported { harness, feature }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid { message } => write!(f, "{message}"),
+            Self::Unsupported { harness, feature } => {
+                write!(f, "{harness} does not support {feature}")
+            }
+            Self::ProgramNotFound { program } => {
+                write!(f, "program `{program}` was not found")
+            }
+            Self::CommandFailed {
+                program,
+                status,
+                stderr,
+            } => {
+                let detail = stderr.trim();
+                if detail.is_empty() {
+                    write!(f, "`{program}` exited with status {status}")
+                } else {
+                    write!(f, "`{program}` exited with status {status}: {detail}")
+                }
+            }
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// The result of preparing or running one harness command.
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone)]
+struct Programs {
+    claude: String,
+    codex: String,
+    pi: String,
+    grok: String,
+    opencode: String,
+}
+
+impl Default for Programs {
+    fn default() -> Self {
+        Self {
+            claude: Harness::ClaudeCode.program().to_owned(),
+            codex: Harness::Codex.program().to_owned(),
+            pi: Harness::Pi.program().to_owned(),
+            grok: Harness::Grok.program().to_owned(),
+            opencode: Harness::OpenCode.program().to_owned(),
+        }
+    }
+}
+
+impl Programs {
+    fn get(&self, harness: Harness) -> &str {
+        match harness {
+            Harness::ClaudeCode => &self.claude,
+            Harness::Codex => &self.codex,
+            Harness::Pi => &self.pi,
+            Harness::Grok => &self.grok,
+            Harness::OpenCode => &self.opencode,
+        }
+    }
+
+    fn set(&mut self, harness: Harness, program: String) {
+        match harness {
+            Harness::ClaudeCode => self.claude = program,
+            Harness::Codex => self.codex = program,
+            Harness::Pi => self.pi = program,
+            Harness::Grok => self.grok = program,
+            Harness::OpenCode => self.opencode = program,
+        }
+    }
+}
+
+/// Calls harness CLIs to install or remove one MCP server.
+///
+/// The type parameter is the thing that starts processes. Embedders use
+/// [`Installer::new`], which starts real processes. Tests pass a runner that
+/// records the command.
+#[derive(Debug, Clone)]
+pub struct Installer<R = ProcessRunner> {
+    runner: R,
+    scope: Scope,
+    current_dir: Option<PathBuf>,
+    programs: Programs,
+}
+
+impl Installer<ProcessRunner> {
+    /// An installer that runs the real harness CLIs, in [`Scope::User`].
+    pub fn new() -> Self {
+        Self {
+            runner: ProcessRunner,
+            scope: Scope::User,
+            current_dir: None,
+            programs: Programs::default(),
+        }
+    }
+}
+
+impl Default for Installer<ProcessRunner> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<R> Installer<R> {
+    /// An installer that uses `runner` to start every command.
+    pub fn with_runner(runner: R) -> Self {
+        Self {
+            runner,
+            scope: Scope::User,
+            current_dir: None,
+            programs: Programs::default(),
+        }
+    }
+
+    /// Where the next calls write. The default is [`Scope::User`].
+    pub fn scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Working directory for project-scoped files, and for any relative path
+    /// the harness resolves itself.
+    pub fn current_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.current_dir = Some(dir.into());
+        self
+    }
+
+    /// Replace the executable used for one harness.
+    ///
+    /// The default is the bare name (`claude`, `codex`, `pi`, `grok`,
+    /// `opencode`). Pass an absolute path when the harness is not on `PATH`,
+    /// or when a test wants a fake one. A path that is not valid Unicode is
+    /// passed lossily, which the operating system may then fail to execute.
+    pub fn program(mut self, harness: Harness, program: impl AsRef<std::path::Path>) -> Self {
+        self.programs
+            .set(harness, program.as_ref().to_string_lossy().into_owned());
+        self
+    }
+
+    /// The `mcp add` command that [`Self::install`] would run, without running it.
+    ///
+    /// Codex install also runs `mcp get` first. This method returns only the
+    /// add. It still refuses a Codex server that carries HTTP headers, and a
+    /// scope the harness does not implement.
+    pub fn install_command(&self, harness: Harness, server: &Server) -> Result<Invocation> {
+        plan::install_command(
+            harness,
+            self.scope,
+            self.programs.get(harness),
+            self.current_dir.as_deref(),
+            server,
+        )
+    }
+
+    /// The `mcp remove` command that [`Self::remove`] would run, without running it.
+    pub fn remove_command(&self, harness: Harness, name: &str) -> Result<Invocation> {
+        plan::remove_command(
+            harness,
+            self.scope,
+            self.programs.get(harness),
+            self.current_dir.as_deref(),
+            name,
+        )
+    }
+}
+
+impl<R: Runner> Installer<R> {
+    /// Install `server` into `harness`.
+    ///
+    /// See the crate documentation for what a second call does on each harness.
+    pub fn install(&self, harness: Harness, server: &Server) -> Result<Outcome> {
+        let add = self.install_command(harness, server)?;
+        if harness == Harness::Codex {
+            return self.install_codex(server.name(), &add);
+        }
+        let output = self.run(&add)?;
+        interpret_add(&add.program, &output)
+    }
+
+    /// Remove the server named `name` from `harness` in the selected scope.
+    ///
+    /// A missing server is [`Outcome::NotInstalled`], not an error. OpenCode
+    /// has no remove command and returns [`Error::Unsupported`].
+    pub fn remove(&self, harness: Harness, name: &str) -> Result<Outcome> {
+        let command = self.remove_command(harness, name)?;
+        let output = self.run(&command)?;
+        if output.status == 0 {
+            Ok(Outcome::Removed)
+        } else if is_absent(&output.stderr) {
+            Ok(Outcome::NotInstalled)
+        } else {
+            Err(failed(&command.program, &output))
+        }
+    }
+
+    fn install_codex(&self, name: &str, add: &Invocation) -> Result<Outcome> {
+        // `get` prints the stored server, environment included, when the name
+        // exists. The status is the only thing we keep.
+        let get = plan::codex_get(
+            self.programs.get(Harness::Codex),
+            self.current_dir.as_deref(),
+            name,
+        );
+        let output = self.run(&get)?;
+        if output.status == 0 {
+            return Ok(Outcome::AlreadyInstalled);
+        }
+        if is_absent(&output.stderr) {
+            let added = self.run(add)?;
+            return interpret_add(&add.program, &added);
+        }
+        Err(failed(&get.program, &output))
+    }
+
+    fn run(&self, invocation: &Invocation) -> Result<Output> {
+        self.runner.run(invocation)
+    }
+}
+
+fn interpret_add(program: &str, output: &Output) -> Result<Outcome> {
+    if output.status == 0 {
+        // pi is the harness that says "Replaced" on a second add. The others
+        // that update in place still say "Added", and that stays Installed.
+        if output.stdout.to_ascii_lowercase().contains("replaced") {
+            Ok(Outcome::Replaced)
+        } else {
+            Ok(Outcome::Installed)
+        }
+    } else if output
+        .stderr
+        .to_ascii_lowercase()
+        .contains("already exists")
+    {
+        Ok(Outcome::AlreadyInstalled)
+    } else {
+        Err(failed(program, output))
+    }
+}
+
+/// True for the not-found sentences observed from claude, codex, pi, and grok.
+///
+/// The shared words are "mcp server named". Matching that, rather than each
+/// sentence, is what keeps a project-scoped pi message (`No project MCP
+/// server named`) and a Claude message (`No MCP server named`) on the same path.
+fn is_absent(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("mcp server named")
+}
+
+fn failed(program: &str, output: &Output) -> Error {
+    Error::CommandFailed {
+        program: program.to_owned(),
+        status: output.status,
+        stderr: output.stderr.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Scripted {
+        inner: Arc<Mutex<ScriptState>>,
+    }
+
+    #[derive(Default)]
+    struct ScriptState {
+        calls: Vec<Vec<String>>,
+        replies: Vec<Output>,
+    }
+
+    impl Scripted {
+        fn replies(replies: Vec<Output>) -> Self {
+            Self {
+                inner: Arc::new(Mutex::new(ScriptState {
+                    calls: Vec::new(),
+                    replies,
+                })),
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.inner.lock().expect("script").calls.clone()
+        }
+    }
+
+    impl Runner for Scripted {
+        fn run(&self, invocation: &Invocation) -> Result<Output> {
+            let mut state = self.inner.lock().expect("script");
+            let mut line = vec![invocation.program.clone()];
+            line.extend(invocation.args.iter().cloned());
+            state.calls.push(line);
+            if state.replies.is_empty() {
+                panic!("no scripted reply left for {invocation:?}");
+            }
+            Ok(state.replies.remove(0))
+        }
+    }
+
+    fn ok(stdout: &str) -> Output {
+        Output {
+            status: 0,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        }
+    }
+
+    fn fail(stderr: &str) -> Output {
+        Output {
+            status: 1,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+        }
+    }
+
+    fn server() -> Server {
+        Server::http("etiage", "http://127.0.0.1:47113/mcp").unwrap()
+    }
+
+    #[test]
+    fn a_second_claude_add_is_already_installed_and_does_not_look_like_a_failure() {
+        let script = Scripted::replies(vec![fail(
+            "MCP server etiage already exists in user config",
+        )]);
+        let outcome = Installer::with_runner(script.clone())
+            .install(Harness::ClaudeCode, &server())
+            .unwrap();
+        assert_eq!(outcome, Outcome::AlreadyInstalled);
+        assert_eq!(script.calls().len(), 1);
+    }
+
+    #[test]
+    fn codex_get_that_finds_the_server_does_not_add_it_again() {
+        let script = Scripted::replies(vec![ok("secret configuration the caller must not log")]);
+        let outcome = Installer::with_runner(script.clone())
+            .install(Harness::Codex, &server())
+            .unwrap();
+        assert_eq!(outcome, Outcome::AlreadyInstalled);
+        let calls = script.calls();
+        assert_eq!(calls.len(), 1, "get is enough: {calls:?}");
+        assert_eq!(calls[0][1], "mcp");
+        assert_eq!(calls[0][2], "get");
+    }
+
+    #[test]
+    fn codex_get_of_a_missing_server_is_followed_by_add() {
+        let script = Scripted::replies(vec![
+            fail("Error: No MCP server named 'etiage' found."),
+            ok("Added"),
+        ]);
+        let outcome = Installer::with_runner(script.clone())
+            .install(Harness::Codex, &server())
+            .unwrap();
+        assert_eq!(outcome, Outcome::Installed);
+        let calls = script.calls();
+        assert_eq!(calls[0][2], "get");
+        assert_eq!(calls[1][2], "add");
+    }
+
+    #[test]
+    fn a_codex_get_that_failed_for_another_reason_does_not_add() {
+        let script = Scripted::replies(vec![fail("permission denied")]);
+        let error = Installer::with_runner(script.clone())
+            .install(Harness::Codex, &server())
+            .unwrap_err();
+        assert!(matches!(error, Error::CommandFailed { .. }), "{error}");
+        assert_eq!(script.calls().len(), 1);
+    }
+
+    #[test]
+    fn pi_saying_replaced_is_a_replacement() {
+        let script = Scripted::replies(vec![ok(
+            "Replaced project MCP server \"etiage\" in .pi/mcp.json.",
+        )]);
+        let outcome = Installer::with_runner(script)
+            .scope(Scope::Project)
+            .install(Harness::Pi, &server())
+            .unwrap();
+        assert_eq!(outcome, Outcome::Replaced);
+    }
+
+    #[test]
+    fn removing_a_server_the_harness_cannot_find_is_not_an_error() {
+        let script =
+            Scripted::replies(vec![fail("No MCP server named 'etiage' in project config")]);
+        let outcome = Installer::with_runner(script)
+            .scope(Scope::Project)
+            .remove(Harness::Grok, "etiage")
+            .unwrap();
+        assert_eq!(outcome, Outcome::NotInstalled);
+    }
+
+    #[test]
+    fn debug_output_redacts_header_and_env_values() {
+        let server = Server::http("etiage", "http://127.0.0.1:47113/mcp")
+            .unwrap()
+            .header("Authorization", "Bearer secret")
+            .unwrap();
+        let text = format!("{server:?}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("Authorization=***"), "{text}");
+    }
+
+    #[test]
+    fn a_name_that_looks_like_a_flag_is_rejected() {
+        let error = Server::http("-rf", "http://127.0.0.1/mcp").unwrap_err();
+        assert!(matches!(error, Error::Invalid { .. }), "{error}");
+    }
+}
