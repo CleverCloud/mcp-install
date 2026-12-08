@@ -31,13 +31,18 @@
 //! | pi | [`Outcome::Replaced`] |
 //! | Grok, OpenCode | [`Outcome::Installed`] — the CLI updates the same entry and still says it added it |
 //! | Vibe | [`Outcome::AlreadyInstalled`] — exit 0 with "already configured" on stdout |
+//! | Gemini | [`Outcome::Replaced`] — the CLI overwrites the entry and exits 0 with "updated" |
 //!
 //! OpenCode has no remove command. [`Installer::remove`] returns
-//! [`Error::Unsupported`] for it.
+//! [`Error::Unsupported`] for it. Amazon Q's `q mcp add` is stdio-only: an
+//! HTTP server is refused for it, and Cline's `cline mcp add` has no env
+//! flag: a stdio server with environment variables is refused for Cline.
 //!
 //! Versions these arguments were checked against, on 2026-12-08: Claude Code
-//! 2.1.339, codex-cli 0.174.0, pi 1.8.0, grok 1.0.104, opencode 2.4.5, and
-//! (for `vibe mcp`) mistral-vibe 3.2.1.
+//! 2.1.339, codex-cli 0.174.0, pi 1.8.0, grok 1.0.104, opencode 2.4.5,
+//! mistral-vibe 3.2.1, gemini-cli (main, `packages/cli/src/commands/mcp`),
+//! cline (main, `apps/cli/src/commands/mcp.ts`), amp 0.0.1796731248-ga3960d,
+//! and amazon-q-developer-cli v1.19.7 (`crates/chat-cli/src/cli/mcp.rs`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -144,6 +149,10 @@ struct Programs {
     grok: String,
     opencode: String,
     vibe: String,
+    gemini: String,
+    cline: String,
+    amp: String,
+    amazonq: String,
 }
 
 impl Default for Programs {
@@ -155,6 +164,10 @@ impl Default for Programs {
             grok: Harness::Grok.program().to_owned(),
             opencode: Harness::OpenCode.program().to_owned(),
             vibe: Harness::Vibe.program().to_owned(),
+            gemini: Harness::Gemini.program().to_owned(),
+            cline: Harness::Cline.program().to_owned(),
+            amp: Harness::Amp.program().to_owned(),
+            amazonq: Harness::AmazonQ.program().to_owned(),
         }
     }
 }
@@ -168,6 +181,10 @@ impl Programs {
             Harness::Grok => &self.grok,
             Harness::OpenCode => &self.opencode,
             Harness::Vibe => &self.vibe,
+            Harness::Gemini => &self.gemini,
+            Harness::Cline => &self.cline,
+            Harness::Amp => &self.amp,
+            Harness::AmazonQ => &self.amazonq,
         }
     }
 
@@ -179,6 +196,10 @@ impl Programs {
             Harness::Grok => self.grok = program,
             Harness::OpenCode => self.opencode = program,
             Harness::Vibe => self.vibe = program,
+            Harness::Gemini => self.gemini = program,
+            Harness::Cline => self.cline = program,
+            Harness::Amp => self.amp = program,
+            Harness::AmazonQ => self.amazonq = program,
         }
     }
 }
@@ -298,12 +319,9 @@ impl<R: Runner> Installer<R> {
         let command = self.remove_command(harness, name)?;
         let output = self.run(&command)?;
         if output.status == 0 {
-            // vibe reports a missing server on stdout with exit 0.
-            if output
-                .stdout
-                .to_ascii_lowercase()
-                .contains("not configured")
-            {
+            // vibe and amazon q report a missing server on stdout with exit 0.
+            let stdout = output.stdout.to_ascii_lowercase();
+            if stdout.contains("not configured") || stdout.contains("no mcp server named") {
                 Ok(Outcome::NotInstalled)
             } else {
                 Ok(Outcome::Removed)
@@ -346,6 +364,9 @@ fn interpret_add(program: &str, output: &Output) -> Result<Outcome> {
         // that update in place still say "Added", and that stays Installed.
         if stdout.contains("replaced") {
             Ok(Outcome::Replaced)
+        } else if stdout.contains("updated") {
+            // gemini overwrites a second add with exit 0 and this sentence.
+            Ok(Outcome::Replaced)
         } else if stdout.contains("already configured") {
             // vibe answers a second add with exit 0 and this sentence.
             Ok(Outcome::AlreadyInstalled)
@@ -363,13 +384,16 @@ fn interpret_add(program: &str, output: &Output) -> Result<Outcome> {
     }
 }
 
-/// True for the not-found sentences observed from claude, codex, pi, and grok.
+/// True for the not-found sentences observed from claude, codex, pi, grok, and amp.
 ///
-/// The shared words are "mcp server named". Matching that, rather than each
-/// sentence, is what keeps a project-scoped pi message (`No project MCP
-/// server named`) and a Claude message (`No MCP server named`) on the same path.
+/// The shared words are "mcp server named" (claude, codex, pi, grok) and
+/// "does not exist" (amp: `MCP server "<name>" does not exist`). Matching those,
+/// rather than each sentence, is what keeps a project-scoped pi message
+/// (`No project MCP server named`) and a Claude message (`No MCP server named`)
+/// on the same path.
 fn is_absent(stderr: &str) -> bool {
-    stderr.to_ascii_lowercase().contains("mcp server named")
+    let stderr = stderr.to_ascii_lowercase();
+    stderr.contains("mcp server named") || stderr.contains("does not exist")
 }
 
 fn failed(program: &str, output: &Output) -> Error {
@@ -523,6 +547,24 @@ mod tests {
         )]);
         let outcome = Installer::with_runner(script)
             .remove(Harness::Vibe, "etiage")
+            .unwrap();
+        assert_eq!(outcome, Outcome::NotInstalled);
+    }
+
+    #[test]
+    fn a_gemini_second_add_that_says_updated_is_a_replacement() {
+        let script = Scripted::replies(vec![ok("MCP server \"etiage\" updated in user settings.")]);
+        let outcome = Installer::with_runner(script)
+            .install(Harness::Gemini, &server())
+            .unwrap();
+        assert_eq!(outcome, Outcome::Replaced);
+    }
+
+    #[test]
+    fn an_amp_remove_of_a_missing_server_is_not_installed() {
+        let script = Scripted::replies(vec![fail("MCP server \"etiage\" does not exist")]);
+        let outcome = Installer::with_runner(script)
+            .remove(Harness::Amp, "etiage")
             .unwrap();
         assert_eq!(outcome, Outcome::NotInstalled);
     }

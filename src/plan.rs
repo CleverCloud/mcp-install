@@ -25,6 +25,18 @@ pub(crate) fn install_command(
             "HTTP headers (codex mcp add has no header flag)",
         ));
     }
+    if matches!(harness, Harness::AmazonQ) && matches!(server.transport(), Transport::Http { .. }) {
+        return Err(Error::unsupported(
+            harness,
+            "HTTP servers (q mcp add is stdio-only; remote servers need the config file)",
+        ));
+    }
+    if matches!(harness, Harness::Cline) && has_stdio_env(server) {
+        return Err(Error::unsupported(
+            harness,
+            "stdio environment variables (cline mcp add has no env flag)",
+        ));
+    }
     let mut args = vec!["mcp".to_owned(), "add".to_owned()];
     match harness {
         Harness::ClaudeCode => claude_add(&mut args, scope, server),
@@ -33,6 +45,10 @@ pub(crate) fn install_command(
         Harness::Grok => grok_add(&mut args, scope, server),
         Harness::OpenCode => opencode_add(&mut args, scope, server),
         Harness::Vibe => vibe_add(&mut args, server),
+        Harness::Gemini => gemini_add(&mut args, scope, server),
+        Harness::Cline => cline_add(&mut args, server),
+        Harness::Amp => amp_add(&mut args, scope, server),
+        Harness::AmazonQ => amazonq_add(&mut args, scope, server),
     }
     Ok(invocation(program, args, current_dir))
 }
@@ -74,6 +90,21 @@ pub(crate) fn remove_command(
         Harness::OpenCode => unreachable!("refused above"),
         // `vibe mcp remove` only touches the user config and takes no scope flag.
         Harness::Vibe => args.push(name.to_owned()),
+        Harness::Gemini => {
+            args.push(name.to_owned());
+            args.push("--scope".to_owned());
+            args.push(gemini_scope(scope).to_owned());
+        }
+        // `cline mcp remove` only touches the user config.
+        Harness::Cline => args.push(name.to_owned()),
+        // `amp mcp remove` checks workspace settings first, then global.
+        Harness::Amp => args.push(name.to_owned()),
+        Harness::AmazonQ => {
+            args.push("--name".to_owned());
+            args.push(name.to_owned());
+            args.push("--scope".to_owned());
+            args.push(amazonq_scope(scope).to_owned());
+        }
     }
     Ok(invocation(program, args, current_dir))
 }
@@ -116,6 +147,15 @@ fn require_scope(harness: Harness, scope: Scope) -> Result<()> {
         Harness::OpenCode => matches!(scope, Scope::User | Scope::Project),
         // One file, the user config.toml. There is no --scope.
         Harness::Vibe => scope == Scope::User,
+        // --scope user|project. The CLI default is project, so the library
+        // always passes the scope explicitly.
+        Harness::Gemini => matches!(scope, Scope::User | Scope::Project),
+        // The CLI writes the global settings file; there is no scope flag.
+        Harness::Cline => scope == Scope::User,
+        // Global by default, --workspace for the project file. No local.
+        Harness::Amp => matches!(scope, Scope::User | Scope::Project),
+        // --scope global|workspace (plus --agent, not used here). No local.
+        Harness::AmazonQ => matches!(scope, Scope::User | Scope::Project),
     };
     if supported {
         Ok(())
@@ -133,6 +173,26 @@ fn require_scope(harness: Harness, scope: Scope) -> Result<()> {
 
 fn has_headers(server: &Server) -> bool {
     matches!(server.transport(), Transport::Http { headers, .. } if !headers.is_empty())
+}
+
+fn has_stdio_env(server: &Server) -> bool {
+    matches!(server.transport(), Transport::Stdio { env, .. } if !env.is_empty())
+}
+
+fn gemini_scope(scope: Scope) -> &'static str {
+    match scope {
+        Scope::User => "user",
+        Scope::Project => "project",
+        Scope::Local => unreachable!("local scope is refused before arguments are built"),
+    }
+}
+
+fn amazonq_scope(scope: Scope) -> &'static str {
+    match scope {
+        Scope::User => "global",
+        Scope::Project => "workspace",
+        Scope::Local => unreachable!("local scope is refused before arguments are built"),
+    }
 }
 
 fn claude_scope(scope: Scope) -> &'static str {
@@ -341,6 +401,125 @@ fn vibe_add(args: &mut Vec<String>, server: &Server) {
             }
         }
     }
+}
+
+fn gemini_add(args: &mut Vec<String>, scope: Scope, server: &Server) {
+    // gemini's own default scope is project; the library passes it explicitly.
+    args.push("--scope".to_owned());
+    args.push(gemini_scope(scope).to_owned());
+    match server.transport() {
+        Transport::Http { url, headers } => {
+            args.push(server.name().to_owned());
+            args.push(url.clone());
+            args.push("--transport".to_owned());
+            args.push("http".to_owned());
+            for header in headers {
+                // gemini uses curl-style headers, like claude and grok.
+                args.push("-H".to_owned());
+                args.push(format!("{}: {}", header.name(), header.value()));
+            }
+        }
+        Transport::Stdio {
+            command,
+            args: cmd,
+            env,
+        } => {
+            for pair in env {
+                args.push("--env".to_owned());
+                args.push(pair.assignment());
+            }
+            args.push(server.name().to_owned());
+            args.push(command.to_owned());
+            // gemini parses unknown options as server args and supports `--`;
+            // the sentinel keeps a flag meant for the server out of the CLI.
+            args.push("--".to_owned());
+            args.extend(cmd.iter().cloned());
+        }
+    }
+}
+
+fn cline_add(args: &mut Vec<String>, server: &Server) {
+    args.push(server.name().to_owned());
+    match server.transport() {
+        Transport::Http { url, headers } => {
+            args.push(url.clone());
+            args.push("--transport".to_owned());
+            args.push("http".to_owned());
+            for header in headers {
+                args.push("--header".to_owned());
+                args.push(format!("{}: {}", header.name(), header.value()));
+            }
+        }
+        Transport::Stdio {
+            command, args: cmd, ..
+        } => {
+            // Without --yes the command opens an interactive wizard; this crate
+            // runs non-interactively (stdin is closed).
+            args.push("--yes".to_owned());
+            args.push("--".to_owned());
+            args.push(command.to_owned());
+            args.extend(cmd.iter().cloned());
+            return;
+        }
+    }
+    args.push("--yes".to_owned());
+}
+
+fn amp_add(args: &mut Vec<String>, scope: Scope, server: &Server) {
+    if scope == Scope::Project {
+        args.push("--workspace".to_owned());
+    }
+    match server.transport() {
+        Transport::Http { url, headers } => {
+            for header in headers {
+                // amp requires KEY=VALUE; the "Name: value" form is rejected.
+                args.push("--header".to_owned());
+                args.push(format!("{}={}", header.name(), header.value()));
+            }
+            args.push(server.name().to_owned());
+            args.push(url.clone());
+        }
+        Transport::Stdio {
+            command,
+            args: cmd,
+            env,
+        } => {
+            for pair in env {
+                args.push("--env".to_owned());
+                args.push(pair.assignment());
+            }
+            args.push(server.name().to_owned());
+            args.push("--".to_owned());
+            args.push(command.to_owned());
+            args.extend(cmd.iter().cloned());
+        }
+    }
+}
+
+fn amazonq_add(args: &mut Vec<String>, scope: Scope, server: &Server) {
+    // HTTP was refused above: `q mcp add` is stdio-only.
+    let Transport::Stdio {
+        command,
+        args: cmd,
+        env,
+    } = server.transport()
+    else {
+        unreachable!("HTTP servers are refused before arguments are built")
+    };
+    args.push("--name".to_owned());
+    args.push(server.name().to_owned());
+    args.push("--command".to_owned());
+    args.push(command.to_owned());
+    for arg in cmd {
+        args.push("--args".to_owned());
+        args.push(arg.clone());
+    }
+    for pair in env {
+        args.push("--env".to_owned());
+        args.push(pair.assignment());
+    }
+    args.push("--scope".to_owned());
+    args.push(amazonq_scope(scope).to_owned());
 }
 
 fn push_stdio(args: &mut Vec<String>, command: &str, cmd: &[String]) {
@@ -567,6 +746,118 @@ mod tests {
     }
 
     #[test]
+    fn gemini_cline_amp_amazonq_match_their_cli_shapes() {
+        // gemini: curl-style headers, scope always explicit (its default is project)
+        assert_eq!(
+            args(Harness::Gemini, Scope::User, &http()),
+            [
+                "mcp",
+                "add",
+                "--scope",
+                "user",
+                "etiage",
+                "http://127.0.0.1:47113/mcp",
+                "--transport",
+                "http",
+                "-H",
+                "X-Test: one"
+            ]
+        );
+        assert_eq!(
+            args(Harness::Gemini, Scope::Project, &stdio()),
+            [
+                "mcp",
+                "add",
+                "--scope",
+                "project",
+                "--env",
+                "DATABASE_URL=postgres://local/db",
+                "pg",
+                "npx",
+                "--",
+                "-y",
+                "server"
+            ]
+        );
+        // cline: --yes for non-interactive, header "Name: value"
+        assert_eq!(
+            args(Harness::Cline, Scope::User, &http()),
+            [
+                "mcp",
+                "add",
+                "etiage",
+                "http://127.0.0.1:47113/mcp",
+                "--transport",
+                "http",
+                "--header",
+                "X-Test: one",
+                "--yes"
+            ]
+        );
+        assert_eq!(
+            args(
+                Harness::Cline,
+                Scope::User,
+                &Server::stdio("pg", "npx", ["-y", "server"]).unwrap()
+            ),
+            ["mcp", "add", "pg", "--yes", "--", "npx", "-y", "server"]
+        );
+        // cline has no env flag for stdio
+        let error =
+            install_command(Harness::Cline, Scope::User, "cline", None, &stdio()).unwrap_err();
+        assert!(matches!(error, Error::Unsupported { .. }), "{error}");
+        // amp: KEY=VALUE headers, --workspace for project, `--` for stdio
+        assert_eq!(
+            args(Harness::Amp, Scope::Project, &http()),
+            [
+                "mcp",
+                "add",
+                "--workspace",
+                "--header",
+                "X-Test=one",
+                "etiage",
+                "http://127.0.0.1:47113/mcp"
+            ]
+        );
+        assert_eq!(
+            args(Harness::Amp, Scope::User, &stdio()),
+            [
+                "mcp",
+                "add",
+                "--env",
+                "DATABASE_URL=postgres://local/db",
+                "pg",
+                "--",
+                "npx",
+                "-y",
+                "server"
+            ]
+        );
+        // amazon q: stdio only, --name/--command/--args, global|workspace
+        assert_eq!(
+            args(Harness::AmazonQ, Scope::Project, &stdio()),
+            [
+                "mcp",
+                "add",
+                "--name",
+                "pg",
+                "--command",
+                "npx",
+                "--args",
+                "-y",
+                "--args",
+                "server",
+                "--env",
+                "DATABASE_URL=postgres://local/db",
+                "--scope",
+                "workspace"
+            ]
+        );
+        let error = install_command(Harness::AmazonQ, Scope::User, "q", None, &http()).unwrap_err();
+        assert!(matches!(error, Error::Unsupported { .. }), "{error}");
+    }
+
+    #[test]
     fn a_scope_the_harness_does_not_have_is_refused() {
         let server = Server::http("etiage", "http://127.0.0.1:47113/mcp").unwrap();
         for harness in [
@@ -575,6 +866,10 @@ mod tests {
             Harness::Grok,
             Harness::OpenCode,
             Harness::Vibe,
+            Harness::Gemini,
+            Harness::Cline,
+            Harness::Amp,
+            Harness::AmazonQ,
         ] {
             let error = install_command(harness, Scope::Local, harness.program(), None, &server)
                 .unwrap_err();
@@ -583,7 +878,7 @@ mod tests {
                 "{harness}: {error}"
             );
         }
-        for harness in [Harness::Codex, Harness::Vibe] {
+        for harness in [Harness::Codex, Harness::Vibe, Harness::Cline] {
             let error = install_command(harness, Scope::Project, harness.program(), None, &server)
                 .unwrap_err();
             assert!(
@@ -615,6 +910,30 @@ mod tests {
                 .unwrap()
                 .args,
             ["mcp", "remove", "etiage"]
+        );
+        assert_eq!(
+            remove_command(Harness::Gemini, Scope::User, "gemini", None, "etiage")
+                .unwrap()
+                .args,
+            ["mcp", "remove", "etiage", "--scope", "user"]
+        );
+        assert_eq!(
+            remove_command(Harness::Cline, Scope::User, "cline", None, "etiage")
+                .unwrap()
+                .args,
+            ["mcp", "remove", "etiage"]
+        );
+        assert_eq!(
+            remove_command(Harness::Amp, Scope::User, "amp", None, "etiage")
+                .unwrap()
+                .args,
+            ["mcp", "remove", "etiage"]
+        );
+        assert_eq!(
+            remove_command(Harness::AmazonQ, Scope::Project, "q", None, "etiage")
+                .unwrap()
+                .args,
+            ["mcp", "remove", "--name", "etiage", "--scope", "workspace"]
         );
     }
 }

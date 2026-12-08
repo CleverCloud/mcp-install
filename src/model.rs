@@ -25,6 +25,15 @@ pub enum Harness {
     OpenCode,
     /// Mistral Vibe. `vibe mcp`. User configuration only.
     Vibe,
+    /// Gemini CLI. `gemini mcp`.
+    Gemini,
+    /// Cline CLI. `cline mcp`. User configuration only.
+    Cline,
+    /// Amp (Sourcegraph). `amp mcp`.
+    Amp,
+    /// Amazon Q Developer CLI. `q mcp`. Stdio servers only: `q mcp add` has
+    /// no URL or header flags, remote servers need the config file.
+    AmazonQ,
 }
 
 impl Harness {
@@ -37,6 +46,10 @@ impl Harness {
             Self::Grok => "grok",
             Self::OpenCode => "opencode",
             Self::Vibe => "vibe",
+            Self::Gemini => "gemini",
+            Self::Cline => "cline",
+            Self::Amp => "amp",
+            Self::AmazonQ => "q",
         }
     }
 
