@@ -20,6 +20,7 @@ fn install_etiage() -> mcp_install::Result<()> {
         Harness::Pi,
         Harness::Grok,
         Harness::OpenCode,
+        Harness::Vibe,
     ] {
         match installer.install(harness, &server) {
             Ok(outcome) => println!("{harness}: {outcome}"),
@@ -37,7 +38,8 @@ project directory happens to be current.
 ## Harnesses
 
 Checked on 2026-12-08 against Claude Code 2.1.339, codex-cli 0.174.0,
-pi 1.8.0, grok 1.0.104, and opencode 2.4.5.
+pi 1.8.0, grok 1.0.104, opencode 2.4.5, and (for `vibe mcp`, from the
+mistral-vibe 3.2.1 source) the `vibe mcp add` / `vibe mcp remove` flags.
 
 | Harness | Add | Remove | Scopes |
 | --- | --- | --- | --- |
@@ -46,6 +48,13 @@ pi 1.8.0, grok 1.0.104, and opencode 2.4.5.
 | pi | `pi mcp add` | `pi mcp remove` | user, project (`-l`) |
 | Grok | `grok mcp add` | `grok mcp remove --scope …` | user, project |
 | OpenCode | `opencode mcp add` | none | user (`--global`), project |
+| Mistral Vibe | `vibe mcp add` | `vibe mcp remove` | user only |
+
+Vibe has no `--` sentinel: a stdio server's arguments go through repeated
+`--arg`, so a flag meant for the server is not read by vibe. An HTTP server
+without headers would start an OAuth browser login, so the add passes
+`--no-login` and the server is saved unauthenticated; run `/mcp login <name>`
+in a vibe session to sign in.
 
 A scope the harness does not implement is an error. The call does not pick
 another scope in its place.
@@ -62,9 +71,11 @@ passed through on every harness.
 | Codex | `codex mcp get` runs first. When the name is present the library does not call `add`, and it discards `get`'s stdout, which can contain stored environment values. |
 | pi | The CLI replaces the server and says so. |
 | Grok and OpenCode | The CLI updates the same entry and still reports an add. |
+| Vibe | Exit 0 with "already configured" on stdout; reported as `already installed`. |
 
 `remove` of a name that is not there returns success with `not installed`.
-OpenCode's remove returns an error that names the missing command.
+OpenCode's remove returns an error that names the missing command. Vibe's
+remove prints "not configured" and exits 0 for a missing name.
 
 ## Embedding
 

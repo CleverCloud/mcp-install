@@ -30,12 +30,14 @@
 //! | Codex | [`Outcome::AlreadyInstalled`], after `mcp get` (its stdout is discarded) |
 //! | pi | [`Outcome::Replaced`] |
 //! | Grok, OpenCode | [`Outcome::Installed`] — the CLI updates the same entry and still says it added it |
+//! | Vibe | [`Outcome::AlreadyInstalled`] — exit 0 with "already configured" on stdout |
 //!
 //! OpenCode has no remove command. [`Installer::remove`] returns
 //! [`Error::Unsupported`] for it.
 //!
 //! Versions these arguments were checked against, on 2026-12-08: Claude Code
-//! 2.1.339, codex-cli 0.174.0, pi 1.8.0, grok 1.0.104, opencode 2.4.5.
+//! 2.1.339, codex-cli 0.174.0, pi 1.8.0, grok 1.0.104, opencode 2.4.5, and
+//! (for `vibe mcp`) mistral-vibe 3.2.1.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -141,6 +143,7 @@ struct Programs {
     pi: String,
     grok: String,
     opencode: String,
+    vibe: String,
 }
 
 impl Default for Programs {
@@ -151,6 +154,7 @@ impl Default for Programs {
             pi: Harness::Pi.program().to_owned(),
             grok: Harness::Grok.program().to_owned(),
             opencode: Harness::OpenCode.program().to_owned(),
+            vibe: Harness::Vibe.program().to_owned(),
         }
     }
 }
@@ -163,6 +167,7 @@ impl Programs {
             Harness::Pi => &self.pi,
             Harness::Grok => &self.grok,
             Harness::OpenCode => &self.opencode,
+            Harness::Vibe => &self.vibe,
         }
     }
 
@@ -173,6 +178,7 @@ impl Programs {
             Harness::Pi => self.pi = program,
             Harness::Grok => self.grok = program,
             Harness::OpenCode => self.opencode = program,
+            Harness::Vibe => self.vibe = program,
         }
     }
 }
@@ -235,7 +241,7 @@ impl<R> Installer<R> {
     /// Replace the executable used for one harness.
     ///
     /// The default is the bare name (`claude`, `codex`, `pi`, `grok`,
-    /// `opencode`). Pass an absolute path when the harness is not on `PATH`,
+    /// `opencode`, `vibe`). Pass an absolute path when the harness is not on `PATH`,
     /// or when a test wants a fake one. A path that is not valid Unicode is
     /// passed lossily, which the operating system may then fail to execute.
     pub fn program(mut self, harness: Harness, program: impl AsRef<std::path::Path>) -> Self {
@@ -292,7 +298,16 @@ impl<R: Runner> Installer<R> {
         let command = self.remove_command(harness, name)?;
         let output = self.run(&command)?;
         if output.status == 0 {
-            Ok(Outcome::Removed)
+            // vibe reports a missing server on stdout with exit 0.
+            if output
+                .stdout
+                .to_ascii_lowercase()
+                .contains("not configured")
+            {
+                Ok(Outcome::NotInstalled)
+            } else {
+                Ok(Outcome::Removed)
+            }
         } else if is_absent(&output.stderr) {
             Ok(Outcome::NotInstalled)
         } else {
@@ -326,10 +341,14 @@ impl<R: Runner> Installer<R> {
 
 fn interpret_add(program: &str, output: &Output) -> Result<Outcome> {
     if output.status == 0 {
+        let stdout = output.stdout.to_ascii_lowercase();
         // pi is the harness that says "Replaced" on a second add. The others
         // that update in place still say "Added", and that stays Installed.
-        if output.stdout.to_ascii_lowercase().contains("replaced") {
+        if stdout.contains("replaced") {
             Ok(Outcome::Replaced)
+        } else if stdout.contains("already configured") {
+            // vibe answers a second add with exit 0 and this sentence.
+            Ok(Outcome::AlreadyInstalled)
         } else {
             Ok(Outcome::Installed)
         }
@@ -486,6 +505,26 @@ mod tests {
             .install(Harness::Pi, &server())
             .unwrap();
         assert_eq!(outcome, Outcome::Replaced);
+    }
+
+    #[test]
+    fn a_vibe_second_add_that_says_already_configured_is_not_a_failure() {
+        let script = Scripted::replies(vec![ok("MCP server `etiage` is already configured.")]);
+        let outcome = Installer::with_runner(script)
+            .install(Harness::Vibe, &server())
+            .unwrap();
+        assert_eq!(outcome, Outcome::AlreadyInstalled);
+    }
+
+    #[test]
+    fn a_vibe_remove_that_finds_nothing_is_not_installed_not_removed() {
+        let script = Scripted::replies(vec![ok(
+            "MCP server `etiage` is not configured in the user config.",
+        )]);
+        let outcome = Installer::with_runner(script)
+            .remove(Harness::Vibe, "etiage")
+            .unwrap();
+        assert_eq!(outcome, Outcome::NotInstalled);
     }
 
     #[test]

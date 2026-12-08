@@ -32,6 +32,7 @@ pub(crate) fn install_command(
         Harness::Pi => pi_add(&mut args, scope, server),
         Harness::Grok => grok_add(&mut args, scope, server),
         Harness::OpenCode => opencode_add(&mut args, scope, server),
+        Harness::Vibe => vibe_add(&mut args, server),
     }
     Ok(invocation(program, args, current_dir))
 }
@@ -71,6 +72,8 @@ pub(crate) fn remove_command(
             args.push(name.to_owned());
         }
         Harness::OpenCode => unreachable!("refused above"),
+        // `vibe mcp remove` only touches the user config and takes no scope flag.
+        Harness::Vibe => args.push(name.to_owned()),
     }
     Ok(invocation(program, args, current_dir))
 }
@@ -111,6 +114,8 @@ fn require_scope(harness: Harness, scope: Scope) -> Result<()> {
         Harness::Grok => matches!(scope, Scope::User | Scope::Project),
         // --global or the project file. No local.
         Harness::OpenCode => matches!(scope, Scope::User | Scope::Project),
+        // One file, the user config.toml. There is no --scope.
+        Harness::Vibe => scope == Scope::User,
     };
     if supported {
         Ok(())
@@ -294,6 +299,50 @@ fn opencode_add(args: &mut Vec<String>, scope: Scope, server: &Server) {
     }
 }
 
+fn vibe_add(args: &mut Vec<String>, server: &Server) {
+    // `vibe mcp add` writes the user config.toml and has no scope flag.
+    args.push(server.name().to_owned());
+    match server.transport() {
+        Transport::Http { url, headers } => {
+            // The transport defaults to streamable-http, which is what
+            // Server::http describes.
+            args.push("--url".to_owned());
+            args.push(url.clone());
+            for header in headers {
+                args.push("--header".to_owned());
+                args.push(format!("{}={}", header.name(), header.value()));
+            }
+            if headers.is_empty() {
+                // Without headers vibe treats the server as OAuth and opens a
+                // browser login. This crate runs non-interactively (stdin is
+                // closed), so the server is saved without signing in; the user
+                // can run `/mcp login <name>` themselves.
+                args.push("--no-login".to_owned());
+            }
+        }
+        Transport::Stdio {
+            command,
+            args: cmd,
+            env,
+        } => {
+            args.push("--transport".to_owned());
+            args.push("stdio".to_owned());
+            args.push("--command".to_owned());
+            args.push(command.to_owned());
+            // vibe has no `--` sentinel: server arguments go through repeated
+            // --arg, so a flag meant for the server cannot be read by vibe.
+            for arg in cmd {
+                args.push("--arg".to_owned());
+                args.push(arg.clone());
+            }
+            for pair in env {
+                args.push("--env".to_owned());
+                args.push(pair.assignment());
+            }
+        }
+    }
+}
+
 fn push_stdio(args: &mut Vec<String>, command: &str, cmd: &[String]) {
     args.push("--".to_owned());
     args.push(command.to_owned());
@@ -470,6 +519,54 @@ mod tests {
     }
 
     #[test]
+    fn vibe_matches_the_flags_of_vibe_mcp_add() {
+        assert_eq!(
+            args(Harness::Vibe, Scope::User, &http()),
+            [
+                "mcp",
+                "add",
+                "etiage",
+                "--url",
+                "http://127.0.0.1:47113/mcp",
+                "--header",
+                "X-Test=one"
+            ]
+        );
+        // A plain HTTP server would start an OAuth browser login; --no-login
+        // keeps the call non-interactive.
+        let plain = Server::http("etiage", "http://127.0.0.1:47113/mcp").unwrap();
+        assert_eq!(
+            args(Harness::Vibe, Scope::User, &plain),
+            [
+                "mcp",
+                "add",
+                "etiage",
+                "--url",
+                "http://127.0.0.1:47113/mcp",
+                "--no-login"
+            ]
+        );
+        assert_eq!(
+            args(Harness::Vibe, Scope::User, &stdio()),
+            [
+                "mcp",
+                "add",
+                "pg",
+                "--transport",
+                "stdio",
+                "--command",
+                "npx",
+                "--arg",
+                "-y",
+                "--arg",
+                "server",
+                "--env",
+                "DATABASE_URL=postgres://local/db"
+            ]
+        );
+    }
+
+    #[test]
     fn a_scope_the_harness_does_not_have_is_refused() {
         let server = Server::http("etiage", "http://127.0.0.1:47113/mcp").unwrap();
         for harness in [
@@ -477,6 +574,7 @@ mod tests {
             Harness::Pi,
             Harness::Grok,
             Harness::OpenCode,
+            Harness::Vibe,
         ] {
             let error = install_command(harness, Scope::Local, harness.program(), None, &server)
                 .unwrap_err();
@@ -485,9 +583,14 @@ mod tests {
                 "{harness}: {error}"
             );
         }
-        let error =
-            install_command(Harness::Codex, Scope::Project, "codex", None, &server).unwrap_err();
-        assert!(matches!(error, Error::Unsupported { .. }), "{error}");
+        for harness in [Harness::Codex, Harness::Vibe] {
+            let error = install_command(harness, Scope::Project, harness.program(), None, &server)
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Unsupported { .. }),
+                "{harness}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -506,6 +609,12 @@ mod tests {
                 .unwrap()
                 .args,
             ["mcp", "remove", "etiage", "-l"]
+        );
+        assert_eq!(
+            remove_command(Harness::Vibe, Scope::User, "vibe", None, "etiage")
+                .unwrap()
+                .args,
+            ["mcp", "remove", "etiage"]
         );
     }
 }
