@@ -8,8 +8,8 @@ use crate::{Error, Result};
 /// Which harness CLI to call.
 ///
 /// The program name is the one on `PATH` (`claude`, `codex`, `pi`, `grok`,
-/// `opencode`). [`crate::Installer::program`] replaces it, which is how tests
-/// point at a fake binary.
+/// `opencode`, `vibe`). [`crate::Installer::program`] replaces it, which is
+/// how tests point at a fake binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Harness {
@@ -23,6 +23,17 @@ pub enum Harness {
     Grok,
     /// OpenCode. `opencode mcp`. It can add a server and has no remove command.
     OpenCode,
+    /// Mistral Vibe. `vibe mcp`. User configuration only.
+    Vibe,
+    /// Gemini CLI. `gemini mcp`.
+    Gemini,
+    /// Cline CLI. `cline mcp`. User configuration only.
+    Cline,
+    /// Amp (Sourcegraph). `amp mcp`.
+    Amp,
+    /// Amazon Q Developer CLI. `q mcp`. Stdio servers only: `q mcp add` has
+    /// no URL or header flags, remote servers need the config file.
+    AmazonQ,
 }
 
 impl Harness {
@@ -34,6 +45,11 @@ impl Harness {
             Self::Pi => "pi",
             Self::Grok => "grok",
             Self::OpenCode => "opencode",
+            Self::Vibe => "vibe",
+            Self::Gemini => "gemini",
+            Self::Cline => "cline",
+            Self::Amp => "amp",
+            Self::AmazonQ => "q",
         }
     }
 
