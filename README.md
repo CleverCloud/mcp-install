@@ -1,7 +1,12 @@
 # mcp-install
 
+[![crates.io](https://img.shields.io/crates/v/mcp-install.svg)](https://crates.io/crates/mcp-install)
+[![docs.rs](https://img.shields.io/docsrs/mcp-install.svg)](https://docs.rs/mcp-install)
+
 A small Rust library that installs one MCP server into the agent harnesses
-on a machine by calling their command-line tools.
+on a machine by calling their command-line tools. Published on
+[crates.io](https://crates.io/crates/mcp-install) (team
+[github:clevercloud:oss](https://crates.io/teams/github:clevercloud:oss)).
 
 It does not edit `settings.json`, `config.toml`, or `mcp.json` itself. Those
 files belong to the harness, and their layout moves. The library builds the
