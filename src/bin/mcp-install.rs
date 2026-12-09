@@ -19,10 +19,12 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!(
-        "usage:\n  mcp-install add <name> <url> [--scope user|project|local] [--header NAME=VALUE]...\n  mcp-install remove <name> [--scope user|project|local]\n  mcp-install list"
-    );
+    eprintln!("{}", usage_text());
     std::process::exit(2);
+}
+
+fn usage_text() -> &'static str {
+    "usage:\n  mcp-install add <name> <url> [--scope user|project|local] [--header NAME=VALUE]...\n  mcp-install remove <name> [--scope user|project|local]\n  mcp-install list"
 }
 
 fn parse_scope(args: &[String]) -> Result<Scope, String> {
@@ -62,6 +64,10 @@ fn run(args: &[String]) -> i32 {
     let Some(command) = args.first() else {
         usage();
     };
+    if matches!(command.as_str(), "-h" | "--help") {
+        println!("{}", usage_text());
+        return 0;
+    }
     match command.as_str() {
         "list" => {
             let installer = Installer::new();
