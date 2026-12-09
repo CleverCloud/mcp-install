@@ -37,6 +37,21 @@ pub enum Harness {
 }
 
 impl Harness {
+    /// Every harness variant, for detection sweeps with
+    /// [`crate::Installer::available_harnesses`].
+    pub const ALL: &'static [Harness] = &[
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Pi,
+        Harness::Grok,
+        Harness::OpenCode,
+        Harness::Vibe,
+        Harness::Gemini,
+        Harness::Cline,
+        Harness::Amp,
+        Harness::AmazonQ,
+    ];
+
     /// The executable name on `PATH`.
     pub const fn program(self) -> &'static str {
         match self {

@@ -296,6 +296,51 @@ impl<R> Installer<R> {
             name,
         )
     }
+
+    /// True when the harness executable can be found on this machine.
+    ///
+    /// A program set with [`Self::program`] that contains a path separator is
+    /// checked at that path; a bare name is looked up on `PATH`. No process is
+    /// started. This is the check to run before [`Self::install`], which would
+    /// otherwise fail with [`Error::ProgramNotFound`].
+    pub fn available(&self, harness: Harness) -> bool {
+        program_on_path(self.programs.get(harness))
+    }
+
+    /// The harnesses whose executable is available on this machine.
+    pub fn available_harnesses(&self) -> Vec<Harness> {
+        Harness::ALL
+            .iter()
+            .copied()
+            .filter(|harness| self.available(*harness))
+            .collect()
+    }
+}
+
+/// True for an executable file at `path`.
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// True for a file at `path`. Windows has no executable bit; the extension
+/// check is left to the caller's `PATHEXT` handling, which this crate does not do.
+#[cfg(not(unix))]
+fn is_executable(path: &std::path::Path) -> bool {
+    path.is_file()
+}
+
+fn program_on_path(program: &str) -> bool {
+    let path = std::path::Path::new(program);
+    if path.components().count() > 1 {
+        return is_executable(path);
+    }
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| is_executable(&dir.join(program))))
+        .unwrap_or(false)
 }
 
 impl<R: Runner> Installer<R> {
@@ -595,5 +640,36 @@ mod tests {
     fn a_name_that_looks_like_a_flag_is_rejected() {
         let error = Server::http("-rf", "http://127.0.0.1/mcp").unwrap_err();
         assert!(matches!(error, Error::Invalid { .. }), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn available_finds_a_program_on_path_or_at_a_path_and_misses_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mcp-install-avail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-harness");
+        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let installer = Installer::with_runner(Scripted::default())
+            .program(Harness::Vibe, &fake)
+            .program(Harness::Gemini, "mcp-install-no-such-program");
+        assert!(installer.available(Harness::Vibe));
+        assert!(!installer.available(Harness::Gemini));
+        // A bare name that is on PATH, like `sh`; every other harness points
+        // at a program that does not exist.
+        let mut installer = Installer::with_runner(Scripted::default()).program(Harness::Pi, "sh");
+        for harness in Harness::ALL {
+            if *harness != Harness::Pi {
+                installer = installer.program(*harness, "mcp-install-no-such-program");
+            }
+        }
+        assert!(installer.available(Harness::Pi));
+
+        let found = installer.available_harnesses();
+        assert_eq!(found, vec![Harness::Pi]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
