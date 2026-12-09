@@ -76,7 +76,8 @@ another scope in its place.
 
 Codex has no header flag. An HTTP server that carries headers is refused for
 Codex rather than installed without them. Stdio environment variables are
-passed through on every harness.
+passed through on every harness that has an env flag — all of them except
+Cline, where they are refused.
 
 ## A second install
 
@@ -116,6 +117,21 @@ calling the harness CLI.
 you want its validation and future format handling for free; use
 `agent-config` when you need file-level guarantees (atomic, reversible
 writes) or the harness has no CLI. They are complementary, not duplicates.
+
+## Command-line binary
+
+`cargo install --path .` (or from crates.io once published) also builds a
+`mcp-install` binary that installs one HTTP server into **every harness
+found on `PATH`**, using the detection above:
+
+```sh
+mcp-install list                                          # harnesses detected
+mcp-install add etiage https://example.com/mcp --header Authorization=Bearer...
+mcp-install remove etiage
+```
+
+Each harness reports its own outcome; the exit code is 1 if any harness
+refused (e.g. Codex with headers) or failed.
 
 ## Embedding
 

@@ -7,9 +7,9 @@ use crate::{Error, Result};
 
 /// Which harness CLI to call.
 ///
-/// The program name is the one on `PATH` (`claude`, `codex`, `pi`, `grok`,
-/// `opencode`, `vibe`). [`crate::Installer::program`] replaces it, which is
-/// how tests point at a fake binary.
+/// The program name is the one on `PATH`; [`Harness::program`] lists the
+/// mapping. [`crate::Installer::program`] replaces it, which is how tests
+/// point at a fake binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Harness {
@@ -295,11 +295,13 @@ impl Header {
         let name = name.into();
         let value = value.into();
         if name.is_empty()
-            || name.contains(':')
+            || name.contains([':', '='])
             || name.chars().any(|c| c.is_whitespace() || c.is_control())
         {
+            // '=' is rejected too: pi, vibe and amp serialize headers as
+            // NAME=VALUE, where a name containing '=' would be ambiguous.
             return Err(Error::invalid(
-                "a header name must be a single token without a colon",
+                "a header name must be a single token without a colon or '='",
             ));
         }
         if value.chars().any(|c| c.is_control()) {
@@ -363,10 +365,18 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
 }
 
 fn validate_url(url: &str) -> Result<()> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
         return Err(Error::invalid(
             "the MCP URL must start with http:// or https://",
         ));
+    };
+    // The authority (host) must be non-empty: "http://" alone is not a server.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(Error::invalid("the MCP URL must have a host"));
     }
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(Error::invalid(
