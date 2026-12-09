@@ -1,0 +1,26 @@
+name: publish
+
+# Publishes the crate to crates.io whenever a GitHub release is published,
+# so the tag, the GitHub release and the crates.io version stay in sync.
+# Requires an Actions secret named CRATES_IO_TOKEN (crates.io API token,
+# scope "publish", owned by a crates.io account with publish rights).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The release is tied to a tag: check out that exact commit so the
+          # published crate matches the tag.
+          ref: ${{ github.event.release.tag_name }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: publish to crates.io
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}

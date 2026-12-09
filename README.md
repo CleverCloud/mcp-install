@@ -167,3 +167,9 @@ Continuous integration on GitHub Actions runs those three commands. The
 tests never call a real harness. They check the argument lists against the
 flags observed above, and they spawn a stand-in program to prove the process
 runner.
+
+Publishing is automated: `.github/workflows/publish.yml` runs
+`cargo publish --locked` whenever a GitHub release is published, using the
+`CRATES_IO_TOKEN` Actions secret. Tag and release as usual
+(`git tag -a vX.Y.Z … && git push origin vX.Y.Z`, then create the release on
+GitHub) and crates.io follows.
