@@ -32,6 +32,7 @@
 //! | Grok, OpenCode | [`Outcome::Installed`] — the CLI updates the same entry and still says it added it |
 //! | Vibe | [`Outcome::AlreadyInstalled`] — exit 0 with "already configured" on stdout |
 //! | Gemini | [`Outcome::Replaced`] — the CLI overwrites the entry and exits 0 with "updated" |
+//! | Amp | [`Outcome::AlreadyInstalled`] — exit 1 with "already exists" on stderr |
 //!
 //! OpenCode has no remove command. [`Installer::remove`] returns
 //! [`Error::Unsupported`] for it. Amazon Q's `q mcp add` is stdio-only: an
@@ -83,7 +84,8 @@ pub enum Error {
         program: String,
         /// The exit status, or `-1` when a signal stopped the process.
         status: i32,
-        /// Standard error from the CLI.
+        /// Standard error from the CLI. Untrusted: some CLIs echo the offending
+        /// argument in usage errors, which can include a header or env value.
         stderr: String,
     },
     /// Starting the process failed for a reason other than a missing program.
@@ -261,8 +263,8 @@ impl<R> Installer<R> {
 
     /// Replace the executable used for one harness.
     ///
-    /// The default is the bare name (`claude`, `codex`, `pi`, `grok`,
-    /// `opencode`, `vibe`). Pass an absolute path when the harness is not on `PATH`,
+    /// The default is the bare name ([`Harness::program`] lists all ten).
+    /// Pass an absolute path when the harness is not on `PATH`,
     /// or when a test wants a fake one. A path that is not valid Unicode is
     /// passed lossily, which the operating system may then fail to execute.
     pub fn program(mut self, harness: Harness, program: impl AsRef<std::path::Path>) -> Self {
@@ -300,11 +302,13 @@ impl<R> Installer<R> {
     /// True when the harness executable can be found on this machine.
     ///
     /// A program set with [`Self::program`] that contains a path separator is
-    /// checked at that path; a bare name is looked up on `PATH`. No process is
-    /// started. This is the check to run before [`Self::install`], which would
-    /// otherwise fail with [`Error::ProgramNotFound`].
+    /// checked at that path — relative paths resolve against
+    /// [`Self::current_dir`] when it is set, like the spawned child would;
+    /// a bare name is looked up on `PATH`. No process is started. This is the
+    /// check to run before [`Self::install`], which would otherwise fail with
+    /// [`Error::ProgramNotFound`].
     pub fn available(&self, harness: Harness) -> bool {
-        program_on_path(self.programs.get(harness))
+        program_on_path(self.programs.get(harness), self.current_dir.as_deref())
     }
 
     /// The harnesses whose executable is available on this machine.
@@ -326,17 +330,35 @@ fn is_executable(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// True for a file at `path`. Windows has no executable bit; the extension
-/// check is left to the caller's `PATHEXT` handling, which this crate does not do.
+/// True for an executable file at `path`. On Windows, where there is no
+/// executable bit, the `PATHEXT` extensions are tried, like `Command::new`
+/// would.
 #[cfg(not(unix))]
 fn is_executable(path: &std::path::Path) -> bool {
-    path.is_file()
+    if path.is_file() {
+        return true;
+    }
+    std::env::var_os("PATHEXT")
+        .map(|pathext| {
+            std::env::split_paths(&pathext).any(|ext| {
+                let mut candidate = path.to_path_buf().into_os_string();
+                candidate.push(&ext);
+                std::path::PathBuf::from(candidate).is_file()
+            })
+        })
+        .unwrap_or(false)
 }
 
-fn program_on_path(program: &str) -> bool {
+fn program_on_path(program: &str, base: Option<&std::path::Path>) -> bool {
     let path = std::path::Path::new(program);
     if path.components().count() > 1 {
-        return is_executable(path);
+        // A relative path is resolved like the child process would resolve
+        // it: against current_dir when set, the process CWD otherwise.
+        let resolved = match base {
+            Some(dir) if path.is_relative() => dir.join(path),
+            _ => path.to_path_buf(),
+        };
+        return is_executable(&resolved);
     }
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| is_executable(&dir.join(program))))
@@ -634,6 +656,21 @@ mod tests {
         let text = format!("{server:?}");
         assert!(!text.contains("secret"), "{text}");
         assert!(text.contains("Authorization=***"), "{text}");
+    }
+
+    #[test]
+    fn invocation_debug_redacts_the_values_after_secret_flags() {
+        let server = Server::http("etiage", "http://127.0.0.1:47113/mcp")
+            .unwrap()
+            .header("Authorization", "Bearer secret")
+            .unwrap();
+        let invocation = Installer::new()
+            .install_command(Harness::ClaudeCode, &server)
+            .unwrap();
+        let text = format!("{invocation:?}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("--header"), "{text}");
+        assert!(text.contains("***"), "{text}");
     }
 
     #[test]

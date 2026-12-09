@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The real process runner, against a stand-in harness rather than Claude or Codex.
 //!
 //! Unit tests never leave the process. This one checks that `Command` is
