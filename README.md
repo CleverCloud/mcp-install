@@ -126,6 +126,11 @@ replaces the executable for one harness when it is not on `PATH`.
 [`Installer::install_command`] returns the `mcp add` invocation without
 running it.
 
+[`Installer::available`] tells whether a harness executable is on `PATH`
+(or at the path set with [`Installer::program`]) without starting a process,
+and [`Installer::available_harnesses`] lists the harnesses present on the
+machine. `install` on a missing harness fails with `Error::ProgramNotFound`.
+
 The child inherits the environment and has its standard input closed. A
 relative project path is resolved from [`Installer::current_dir`], or from
 the process working directory when that is unset.
